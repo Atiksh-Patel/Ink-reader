@@ -562,4 +562,136 @@ class MainActivity : Activity() {
 
     private fun toggleUi() {
         if (banner.visibility == View.VISIBLE) {
-            banner.visibility = View.G
+                        banner.visibility = View.GONE
+            scroller.visibility = View.GONE
+        } else {
+            banner.visibility = View.VISIBLE
+            scroller.visibility = View.VISIBLE
+            updateScroller(snap = true)
+        }
+    }
+
+    // ---------- Rendering / preloading ----------
+
+    private fun prefetch() {
+        val n = heights.size
+        if (n == 0) return
+        val first = max(0, lm.findFirstVisibleItemPosition())
+        val last = max(first, lm.findLastVisibleItemPosition())
+        wantFirst = max(0, first - behind)
+        wantLast = min(n - 1, last + ahead)
+        for (p in first..wantLast) request(p)
+        for (p in first - 1 downTo wantFirst) request(p)
+    }
+
+    private fun request(pos: Int) {
+        if (pos < 0 || pos >= heights.size) return
+        if (cache.get(pos) != null || !inFlight.add(pos)) return
+        exec.execute {
+            if (pos < wantFirst || pos > wantLast) {
+                main.post { inFlight.remove(pos); prefetch() }
+                return@execute
+            }
+            val bmp = renderPage(pos)
+            main.post {
+                inFlight.remove(pos)
+                if (bmp != null) {
+                    cache.put(pos, bmp)
+                    (rv.findViewHolderForAdapterPosition(pos) as? PageVH)?.iv?.setImageBitmap(bmp)
+                }
+            }
+        }
+    }
+
+    private fun renderPage(pos: Int): Bitmap? {
+        return try {
+            var w = screenW
+            var h = heights[pos]
+            if (w.toLong() * h > maxPixels) {
+                val f = sqrt(maxPixels.toDouble() / (w.toLong() * h))
+                w = max(1, (w * f).toInt()); h = max(1, (h * f).toInt())
+            }
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.WHITE)
+            synchronized(lock) {
+                val r = renderer ?: return null
+                val page = r.openPage(pos)
+                try { page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY) }
+                finally { page.close() }
+            }
+            bmp
+        } catch (e: OutOfMemoryError) {
+            cache.evictAll(); null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    class PageVH(val iv: ImageView) : RecyclerView.ViewHolder(iv)
+
+    inner class PageAdapter : RecyclerView.Adapter<PageVH>() {
+        override fun getItemCount() = heights.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PageVH {
+            val iv = ImageView(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(-1, 100)
+                scaleType = ImageView.ScaleType.FIT_XY
+                setBackgroundColor(0xFF0B0B0B.toInt())
+            }
+            return PageVH(iv)
+        }
+
+        override fun onBindViewHolder(h: PageVH, pos: Int) {
+            val lp = h.iv.layoutParams
+            lp.height = heights[pos]
+            h.iv.layoutParams = lp
+            wantFirst = min(wantFirst, pos); wantLast = max(wantLast, pos)
+            val b = cache.get(pos)
+            if (b != null) h.iv.setImageBitmap(b) else {
+                h.iv.setImageDrawable(null)
+                request(pos)
+            }
+        }
+
+        override fun onViewRecycled(h: PageVH) { h.iv.setImageDrawable(null) }
+    }
+
+    // ---------- One-tap UI ----------
+
+    private var downX = 0f
+    private var downY = 0f
+    private var downTime = 0L
+    private var moved = false
+    private var ignoreTap = false
+
+    private fun setupTouch() {
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
+        val tapMs = ViewConfiguration.getLongPressTimeout()
+        fun handle(e: MotionEvent) {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x; downY = e.y; downTime = e.eventTime
+                    moved = false
+                    ignoreTap = rv.scrollState != RecyclerView.SCROLL_STATE_IDLE
+                }
+                MotionEvent.ACTION_MOVE ->
+                    if (abs(e.x - downX) > slop || abs(e.y - downY) > slop) moved = true
+                MotionEvent.ACTION_UP ->
+                    if (!moved && !ignoreTap && e.eventTime - downTime < tapMs) toggleUi()
+            }
+        }
+        rv.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
+            override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
+                handle(e); return false
+            }
+        })
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        exec.shutdownNow()
+        synchronized(lock) {
+            try { renderer?.close(); pfd?.close() } catch (_: Exception) {}
+        }
+    }
+}

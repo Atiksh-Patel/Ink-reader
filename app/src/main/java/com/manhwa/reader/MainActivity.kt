@@ -136,8 +136,8 @@ class MainActivity : Activity() {
         scroller = ScrollerView(this).apply { visibility = View.GONE }
         root.addView(
             scroller,
-            FrameLayout.LayoutParams(dp(96), -1, Gravity.END).apply {
-                topMargin = dp(90); bottomMargin = dp(40)
+            FrameLayout.LayoutParams(dp(120), -1, Gravity.END).apply {
+                topMargin = dp(76); bottomMargin = dp(40)
             }
         )
         scroller.onDrag = { f ->

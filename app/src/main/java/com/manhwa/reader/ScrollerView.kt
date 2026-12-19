@@ -3,10 +3,13 @@ package com.manhwa.reader
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -17,9 +20,9 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Pin on a thin track at the right edge. The round head is on the left and
- * the point touches the track on the right. A small "x/y" label floats above
- * the head. Behaves like a spring-loaded lever.
+ * Liquid-glass pin on a glass groove at the right edge. Round head on the left,
+ * point touching the track on the right, "x/y" glass capsule floating above.
+ * Behaves like a spring-loaded lever.
  */
 class ScrollerView(ctx: Context) : View(ctx) {
     private val d = resources.displayMetrics.density
@@ -50,25 +53,72 @@ class ScrollerView(ctx: Context) : View(ctx) {
     private var grabOff = 0f
     private var lastExclCy = -9999
 
-    private val trackP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0x40FFFFFF; strokeWidth = 2 * d; strokeCap = Paint.Cap.ROUND
-    }
-    private val pinP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFD7192A.toInt() }
-    private val holeP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1A1A1A.toInt() }
-    private val haloP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; alpha = 0 }
-    private val pillP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE61A1A1A.toInt() }
-    private val textP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; textSize = 11f * d; textAlign = Paint.Align.CENTER
-    }
-
+    // ---- geometry ----
     private val r = 13 * d
-    private val padTop = 42 * d
+    private val padTop = 56 * d
     private val padBottom = 10 * d
     private val trackInset = 6 * d
     private val touchZone = 52 * d
+    private val pillH = 30 * d
+    private val pillGap = 14 * d
+
     private val path = Path()
     private val oval = RectF()
     private val pill = RectF()
+    private val groove = RectF()
+    private val spec = RectF()
+
+    // ---- glass paints (all gradients are local & vertical, built once) ----
+    private val grooveFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x26FFFFFF }
+    private val grooveRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x55FFFFFF; style = Paint.Style.STROKE; strokeWidth = 0.8f * d
+    }
+
+    private val shadowP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x45000000 }
+    private val pinTint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = LinearGradient(
+            0f, -r, 0f, r,
+            0xB8FF6F7C.toInt(), 0x96C4182A.toInt(), Shader.TileMode.CLAMP
+        )
+    }
+    private val pinSheen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = LinearGradient(
+            0f, -r, 0f, 0.2f * r,
+            0x88FFFFFF.toInt(), 0x00FFFFFF, Shader.TileMode.CLAMP
+        )
+    }
+    private val pinRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.3f * d
+        shader = LinearGradient(
+            0f, -r, 0f, r,
+            0xF0FFFFFF.toInt(), 0x33FFFFFF, Shader.TileMode.CLAMP
+        )
+    }
+    private val specP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xB4FFFFFF.toInt() }
+    private val lensFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x55FFFFFF }
+    private val lensRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xA0FFFFFF.toInt(); style = Paint.Style.STROKE; strokeWidth = 0.9f * d
+    }
+    private val haloP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; alpha = 0 }
+
+    private val pillBase = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x9E10121A.toInt() }
+    private val pillSheen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = LinearGradient(
+            0f, 0f, 0f, pillH,
+            0x60FFFFFF, 0x06FFFFFF, Shader.TileMode.CLAMP
+        )
+    }
+    private val pillRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.2f * d
+        shader = LinearGradient(
+            0f, 0f, 0f, pillH,
+            0xD0FFFFFF.toInt(), 0x28FFFFFF, Shader.TileMode.CLAMP
+        )
+    }
+    private val textP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; textSize = 14f * d; textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
 
     private val tick = Runnable { step() }
 
@@ -129,43 +179,71 @@ class ScrollerView(ctx: Context) : View(ctx) {
 
     override fun onDraw(c: Canvas) {
         val tx = width - trackInset          // track + pin tip
-        val cx = tx - 2 * r                  // head centre (left of the tip)
-        c.drawLine(tx, padTop, tx, height - padBottom, trackP)
+        val cx = tx - 2 * r                  // head centre
         val cy = centerY(pos)
 
+        // Glass groove
+        groove.set(tx - 2.5f * d, padTop, tx + 2.5f * d, height - padBottom)
+        c.drawRoundRect(groove, 2.5f * d, 2.5f * d, grooveFill)
+        c.drawRoundRect(groove, 2.5f * d, 2.5f * d, grooveRim)
+
+        // ---- Pin (local coords: head centre = 0,0 ; tip = 2r,0) ----
         c.save()
-        c.rotate(angle, tx, cy)
-        c.scale(sc, sc, cx, cy)
+        c.translate(cx, cy)
+        c.rotate(angle, 2 * r, 0f)
+        c.scale(sc, sc, 0f, 0f)
 
         val glow = ((sc - 1f) / 0.3f * 70f).toInt().coerceIn(0, 90)
         if (glow > 0) {
             haloP.alpha = glow
-            c.drawCircle(cx, cy, r * 1.4f, haloP)
+            c.drawCircle(0f, 0f, r * 1.45f, haloP)
         }
 
-        // Tip on the right, round head on the left
         path.reset()
-        path.moveTo(tx, cy)
-        path.lineTo(cx + r * 0.5f, cy + r * 0.8660254f)
-        oval.set(cx - r, cy - r, cx + r, cy + r)
+        path.moveTo(2 * r, 0f)
+        path.lineTo(0.5f * r, 0.8660254f * r)
+        oval.set(-r, -r, r, r)
         path.arcTo(oval, 60f, 240f, false)
         path.close()
-        c.drawPath(path, pinP)
-        c.drawCircle(cx, cy, r * 0.38f, holeP)
+
+        c.save()
+        c.translate(0f, 2.2f * d)            // soft drop shadow
+        c.drawPath(path, shadowP)
         c.restore()
 
-        // Page label above the head
+        c.drawPath(path, pinTint)            // tinted glass body
+        c.drawPath(path, pinSheen)           // top sheen
+        c.drawPath(path, pinRim)             // bright rim
+        spec.set(-0.72f * r, -0.80f * r, -0.08f * r, -0.36f * r)
+        c.drawOval(spec, specP)              // specular glint
+        c.drawCircle(0f, 0f, r * 0.36f, lensFill)   // glass lens in the middle
+        c.drawCircle(0f, 0f, r * 0.36f, lensRim)
+        c.restore()
+
+        // ---- Page capsule ----
         if (label.isNotEmpty()) {
-            val pw = textP.measureText(label) + 16 * d
-            val ph = 22 * d
-            val bottom = cy - r * sc - 6 * d
-            val top = bottom - ph
+            val pw = textP.measureText(label) + 26 * d
+            val bottom = cy - r * sc - pillGap
+            val top = bottom - pillH
             val maxL = max(2 * d, width - 2 * d - pw)
             val left = min(max(cx - pw / 2, 2 * d), maxL)
-            pill.set(left, top, left + pw, bottom)
-            c.drawRoundRect(pill, ph / 2, ph / 2, pillP)
+            val rad = pillH / 2
+
+            c.save()
+            c.translate(left, top)
+            pill.set(0f, 0f, pw, pillH)
+            // soft shadow
+            c.save()
+            c.translate(0f, 2.5f * d)
+            c.drawRoundRect(pill, rad, rad, shadowP)
+            c.restore()
+            c.drawRoundRect(pill, rad, rad, pillBase)
+            c.drawRoundRect(pill, rad, rad, pillSheen)
+            pill.inset(0.6f * d, 0.6f * d)
+            c.drawRoundRect(pill, rad, rad, pillRim)
             val fm = textP.fontMetrics
-            c.drawText(label, pill.centerX(), pill.centerY() - (fm.ascent + fm.descent) / 2, textP)
+            c.drawText(label, pw / 2, pillH / 2 - (fm.ascent + fm.descent) / 2, textP)
+            c.restore()
         }
     }
 

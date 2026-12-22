@@ -101,23 +101,29 @@ class ScrollerView(ctx: Context) : View(ctx) {
     }
     private val haloP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; alpha = 0 }
 
-    private val pillBase = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x9E10121A.toInt() }
+    // Clear glass capsule: faint tint, top sheen, gloss line, bright rim
+    private val pillShadowP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x30000000 }
+    private val pillBase = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x2E101018 }
     private val pillSheen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         shader = LinearGradient(
             0f, 0f, 0f, pillH,
-            0x60FFFFFF, 0x06FFFFFF, Shader.TileMode.CLAMP
+            0x70FFFFFF, 0x0CFFFFFF, Shader.TileMode.CLAMP
         )
     }
+    private val pillGloss = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x80FFFFFF.toInt() }
     private val pillRim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE; strokeWidth = 1.2f * d
         shader = LinearGradient(
             0f, 0f, 0f, pillH,
-            0xD0FFFFFF.toInt(), 0x28FFFFFF, Shader.TileMode.CLAMP
+            intArrayOf(0xE8FFFFFF.toInt(), 0x22FFFFFF, 0x70FFFFFF),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
         )
     }
+    private val glossRect = RectF()
     private val textP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; textSize = 14f * d; textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        setShadowLayer(3f * d, 0f, 1f * d, 0xB0000000.toInt())
     }
 
     private val tick = Runnable { step() }
@@ -235,10 +241,12 @@ class ScrollerView(ctx: Context) : View(ctx) {
             // soft shadow
             c.save()
             c.translate(0f, 2.5f * d)
-            c.drawRoundRect(pill, rad, rad, shadowP)
+            c.drawRoundRect(pill, rad, rad, pillShadowP)
             c.restore()
             c.drawRoundRect(pill, rad, rad, pillBase)
             c.drawRoundRect(pill, rad, rad, pillSheen)
+            glossRect.set(rad * 0.8f, 3f * d, pw - rad * 0.8f, 5.5f * d)
+            c.drawRoundRect(glossRect, 1.5f * d, 1.5f * d, pillGloss)
             pill.inset(0.6f * d, 0.6f * d)
             c.drawRoundRect(pill, rad, rad, pillRim)
             val fm = textP.fontMetrics
@@ -324,5 +332,144 @@ class BackView(ctx: Context) : View(ctx) {
         path.lineTo(w * 0.40f, h * 0.50f)
         path.lineTo(w * 0.58f, h * 0.70f)
         c.drawPath(path, p)
+    }
+}
+
+
+/**
+ * Volume-style glass bar for screen brightness. Fills from the bottom.
+ * Can also be dragged directly when visible.
+ */
+class BrightnessBar(ctx: Context) : View(ctx) {
+    private val d = resources.displayMetrics.density
+
+    var level = 0.5f
+        set(v) {
+            field = v.coerceIn(0f, 1f)
+            invalidate()
+        }
+    var onLevel: ((Float) -> Unit)? = null
+    var onTouchStart: (() -> Unit)? = null
+    var onTouchEnd: (() -> Unit)? = null
+
+    private val body = RectF()
+    private val clip = Path()
+    private val inset = 3f * d
+
+    private val shadowP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x38000000 }
+    private val baseP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x34101018 }
+    private val fillP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val sheenP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rimP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.3f * d
+    }
+    private val edgeP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xC0FFFFFF.toInt(); strokeWidth = 1.6f * d; strokeCap = Paint.Cap.ROUND
+    }
+    private val glossP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x70FFFFFF }
+    private val iconP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; strokeWidth = 1.7f * d; strokeCap = Paint.Cap.ROUND
+        style = Paint.Style.FILL_AND_STROKE
+    }
+    private val iconHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x66000000; strokeWidth = 3.8f * d; strokeCap = Paint.Cap.ROUND
+        style = Paint.Style.FILL_AND_STROKE
+    }
+    private val gloss = RectF()
+
+    private var startY = 0f
+    private var startLevel = 0f
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        fillP.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            0xD8FFFFFF.toInt(), 0x90FFFFFF.toInt(), Shader.TileMode.CLAMP
+        )
+        sheenP.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            0x55FFFFFF, 0x08FFFFFF, Shader.TileMode.CLAMP
+        )
+        rimP.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            intArrayOf(0xF0FFFFFF.toInt(), 0x28FFFFFF, 0x80FFFFFF.toInt()),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat(); val h = height.toFloat()
+        body.set(inset, inset, w - inset, h - 2 * inset)
+        val rad = body.width() / 2
+
+        // soft drop shadow
+        c.save()
+        c.translate(0f, 2.5f * d)
+        c.drawRoundRect(body, rad, rad, shadowP)
+        c.restore()
+
+        // glass body
+        c.drawRoundRect(body, rad, rad, baseP)
+
+        c.save()
+        clip.reset()
+        clip.addRoundRect(body, rad, rad, Path.Direction.CW)
+        c.clipPath(clip)
+
+        // level fill
+        val fillTop = body.bottom - level * body.height()
+        c.drawRect(body.left, fillTop, body.right, body.bottom, fillP)
+        if (level in 0.03f..0.97f) {
+            c.drawLine(body.left + rad * 0.5f, fillTop, body.right - rad * 0.5f, fillTop, edgeP)
+        }
+        // overall sheen
+        c.drawRect(body, sheenP)
+        c.restore()
+
+        // gloss line on the left side + rim
+        gloss.set(body.left + 4f * d, body.top + rad, body.left + 6.5f * d, body.bottom - rad * 1.6f)
+        c.drawRoundRect(gloss, 1.5f * d, 1.5f * d, glossP)
+        c.drawRoundRect(body, rad, rad, rimP)
+
+        // sun icon at the bottom
+        drawSun(c, w / 2, body.bottom - 22f * d, iconHalo)
+        drawSun(c, w / 2, body.bottom - 22f * d, iconP)
+    }
+
+    private fun drawSun(c: Canvas, cx: Float, cy: Float, p: Paint) {
+        c.drawCircle(cx, cy, 4.2f * d, p)
+        for (i in 0 until 8) {
+            val a = Math.toRadians(i * 45.0)
+            val ca = Math.cos(a).toFloat(); val sa = Math.sin(a).toFloat()
+            c.drawLine(
+                cx + ca * 7f * d, cy + sa * 7f * d,
+                cx + ca * 9.5f * d, cy + sa * 9.5f * d, p
+            )
+        }
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent.requestDisallowInterceptTouchEvent(true)
+                startY = e.y; startLevel = level
+                onTouchStart?.invoke()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                level = startLevel + (startY - e.y) / max(1f, height - 3 * inset)
+                onLevel?.invoke(level)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onTouchEnd?.invoke()
+        }
+        return true
+    }
+
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        super.onLayout(changed, l, t, r, b)
+        if (Build.VERSION.SDK_INT >= 29) {
+            setSystemGestureExclusionRects(
+                listOf(Rect(0, 0, r - l, min(b - t, (200 * d).toInt())))
+            )
+        }
     }
 }

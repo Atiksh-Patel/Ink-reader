@@ -1,5 +1,6 @@
 package com.manhwa.reader
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
@@ -13,8 +14,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.LruCache
 import android.view.Gravity
+import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
+import android.view.ScaleGestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -49,6 +54,7 @@ class MainActivity : Activity() {
     private lateinit var banner: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var status: TextView
+    private lateinit var brightBar: BrightnessBar
 
     private var renderer: PdfRenderer? = null
     private var pfd: ParcelFileDescriptor? = null
@@ -124,6 +130,9 @@ class MainActivity : Activity() {
             overScrollMode = View.OVER_SCROLL_NEVER
             itemAnimator = null
             setItemViewCacheSize(6)
+            clipToPadding = false
+            pivotX = 0f
+            pivotY = 0f
         }
         root.addView(rv, FrameLayout.LayoutParams(-1, -1))
 
@@ -141,7 +150,7 @@ class MainActivity : Activity() {
             }
         )
         scroller.onDrag = { f ->
-            val maxOff = max(1L, total - rv.height)
+            val maxOff = scrollRange()
             val off = (f * maxOff).toLong()
             scroller.label = pageLabelAt(off)
             scrollToOffset(off)
@@ -169,6 +178,23 @@ class MainActivity : Activity() {
         }
         root.addView(banner, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
+        // Brightness bar (left edge, appears after holding the upper-left area)
+        brightBar = BrightnessBar(this).apply {
+            visibility = View.GONE
+            alpha = 0f
+            onLevel = { setBrightness(it) }
+            onTouchStart = { main.removeCallbacks(hideBarRunnable) }
+            onTouchEnd = { scheduleHideBar() }
+        }
+        root.addView(
+            brightBar,
+            FrameLayout.LayoutParams(dp(56), dp(230), Gravity.START or Gravity.TOP).apply {
+                leftMargin = dp(24); topMargin = dp(140)
+            }
+        )
+        val savedBrightness = prefs.getFloat("brightness", -1f)
+        if (savedBrightness > 0f) setBrightness(savedBrightness)
+
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val top = max(
                 insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars()).top,
@@ -180,6 +206,7 @@ class MainActivity : Activity() {
 
         setContentView(root)
 
+        setupZoom()
         setupTouch()
         handleIntent(intent)
     }
@@ -276,6 +303,7 @@ class MainActivity : Activity() {
         for (i in h.indices) prefix[i + 1] = prefix[i] + h[i]
         total = prefix[h.size]
         status.visibility = View.GONE
+        resetZoom()
 
         var startPage = 0
         val saved = posKey?.let { prefs.getString(it, null) }?.split(":")
@@ -300,7 +328,10 @@ class MainActivity : Activity() {
         rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                 prefetch()
-                if (scroller.visibility == View.VISIBLE && !scroller.dragging) updateScroller()
+                if (scroller.visibility == View.VISIBLE && !scroller.dragging) {
+                    updateScroller()
+                    scheduleUiHide()
+                }
             }
             override fun onScrollStateChanged(rv: RecyclerView, state: Int) {
                 if (state == RecyclerView.SCROLL_STATE_IDLE) savePosition()
@@ -336,9 +367,9 @@ class MainActivity : Activity() {
     private fun pageLabelAt(off: Long): String {
         val n = heights.size
         if (n == 0) return ""
-        val maxOff = max(1L, total - rv.height)
+        val maxOff = scrollRange()
         val f = (off.toFloat() / maxOff).coerceIn(0f, 1f)
-        val probe = off + (f * rv.height).toLong()
+        val probe = off + (f * (rv.height / zoom)).toLong()
         var idx = java.util.Arrays.binarySearch(prefix, 0, n, probe)
         if (idx < 0) idx = -idx - 2
         val p = idx.coerceIn(0, n - 1)
@@ -351,7 +382,7 @@ class MainActivity : Activity() {
         if (first < 0) return
         val top = lm.findViewByPosition(first)?.top ?: 0
         val cur = prefix[first] - top
-        val maxOff = max(1L, total - rv.height)
+        val maxOff = scrollRange()
         scroller.label = pageLabelAt(cur)
         scroller.setFrac(cur.toFloat() / maxOff, snap)
     }
@@ -365,14 +396,28 @@ class MainActivity : Activity() {
         lm.scrollToPositionWithOffset(p, -(off - prefix[p]).toInt())
     }
 
+    private val uiHideMs = 1500L   // layout hides this long after your last touch / scroll
+
+    private val hideUiRunnable = Runnable {
+        banner.visibility = View.GONE
+        scroller.visibility = View.GONE
+    }
+
+    private fun scheduleUiHide() {
+        main.removeCallbacks(hideUiRunnable)
+        main.postDelayed(hideUiRunnable, uiHideMs)
+    }
+
     private fun toggleUi() {
         if (banner.visibility == View.VISIBLE) {
+            main.removeCallbacks(hideUiRunnable)
             banner.visibility = View.GONE
             scroller.visibility = View.GONE
         } else {
             banner.visibility = View.VISIBLE
             scroller.visibility = View.VISIBLE
             updateScroller(snap = true)
+            scheduleUiHide()
         }
     }
 
@@ -461,13 +506,266 @@ class MainActivity : Activity() {
         override fun onViewRecycled(h: PageVH) { h.iv.setImageDrawable(null) }
     }
 
-    // ---------- One-tap UI ----------
+    // ---------- Brightness ----------
 
-    private var downX = 0f
-    private var downY = 0f
+    private var brightness = -1f
+
+    private fun currentBrightness(): Float {
+        if (brightness >= 0f) return brightness
+        val w = window.attributes.screenBrightness
+        if (w >= 0f) return w
+        return try {
+            (Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f)
+                .coerceIn(0.02f, 1f)
+        } catch (_: Exception) { 0.5f }
+    }
+
+    private fun setBrightness(v: Float) {
+        brightness = v.coerceIn(0.02f, 1f)
+        val a = window.attributes
+        a.screenBrightness = brightness
+        window.attributes = a
+        brightBar.level = brightness
+    }
+
+    private val hideBarRunnable = Runnable {
+        brightBar.animate().cancel()
+        brightBar.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(220)
+            .withEndAction { brightBar.visibility = View.GONE }.start()
+    }
+
+    private fun showBrightBar(level: Float) {
+        main.removeCallbacks(hideBarRunnable)
+        brightBar.animate().cancel()
+        brightBar.level = level
+        if (brightBar.visibility != View.VISIBLE) {
+            brightBar.alpha = 0f; brightBar.scaleX = 0.92f; brightBar.scaleY = 0.92f
+            brightBar.visibility = View.VISIBLE
+        }
+        brightBar.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).start()
+    }
+
+    private fun scheduleHideBar() {
+        if (brightness >= 0f) prefs.edit().putFloat("brightness", brightness).apply()
+        main.removeCallbacks(hideBarRunnable)
+        main.postDelayed(hideBarRunnable, 1600)
+    }
+
+    // ---------- Zoom: pinch, double-tap + drag (one hand), double-tap ----------
+
+    private var zoom = 1f
+    private val maxZoom = 4f
+    private var scrollRem = 0f
+    private var zoomAnim: ValueAnimator? = null
+    private lateinit var scaleDetector: ScaleGestureDetector
+    private lateinit var tapDetector: GestureDetector
+    private var scaledThisGesture = false
+    private var lastFx = 0f
+    private var lastFy = 0f
+
+    private fun scrollRange(): Long = max(1L, total + rv.paddingBottom - rv.height)
+
+    private fun clampTx(tx: Float, s: Float): Float {
+        val w = rv.width.toFloat()
+        return tx.coerceIn(w * (1f - s), 0f)
+    }
+
+    /** While zoomed the screen shows only the top 1/zoom of the list, so add bottom room to reach the end. */
+    private fun updateRvPadding() {
+        val pb = (rv.height * (1f - 1f / zoom)).toInt()
+        if (rv.paddingBottom != pb) rv.setPadding(0, 0, 0, pb)
+    }
+
+    private fun scrollRvBy(dy: Float) {
+        val t = dy + scrollRem
+        val i = t.toInt()
+        scrollRem = t - i
+        if (i != 0) rv.scrollBy(0, i)
+    }
+
+    private fun applyZoom(target: Float, fx: Float, fy: Float) {
+        val s0 = zoom
+        val s1 = target.coerceIn(1f, maxZoom)
+        if (s1 == s0) return
+        val tx = fx - (fx - rv.translationX) * s1 / s0
+        zoom = s1
+        rv.scaleX = s1
+        rv.scaleY = s1
+        rv.translationX = clampTx(tx, s1)
+        updateRvPadding()
+        scrollRvBy(fy / s0 - fy / s1)   // keep the content under your fingers in place
+    }
+
+    private fun resetZoom() {
+        zoomAnim?.cancel()
+        zoom = 1f
+        rv.scaleX = 1f
+        rv.scaleY = 1f
+        rv.translationX = 0f
+        rv.setPadding(0, 0, 0, 0)
+    }
+
+    private fun toggleZoomAt(fx: Float, fy: Float) {
+        val to = if (zoom > 1.05f) 1f else 2f
+        zoomAnim?.cancel()
+        zoomAnim = ValueAnimator.ofFloat(zoom, to).apply {
+            duration = 220
+            addUpdateListener { applyZoom(it.animatedValue as Float, fx, fy) }
+            start()
+        }
+    }
+
+    private fun setupZoom() {
+        scaleDetector = ScaleGestureDetector(this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                    zoomAnim?.cancel()
+                    scaledThisGesture = true
+                    lastFx = d.focusX; lastFy = d.focusY
+                    return true
+                }
+                override fun onScale(d: ScaleGestureDetector): Boolean {
+                    val fx = d.focusX; val fy = d.focusY
+                    applyZoom(zoom * d.scaleFactor, fx, fy)
+                    // moving two fingers also pans
+                    rv.translationX = clampTx(rv.translationX + (fx - lastFx), zoom)
+                    scrollRvBy(-(fy - lastFy) / zoom)
+                    lastFx = fx; lastFy = fy
+                    return true
+                }
+            })
+        // double tap, then drag: down = zoom in, up = zoom out
+        scaleDetector.isQuickScaleEnabled = true
+
+        tapDetector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                doubleTapGesture = true
+                return false
+            }
+            override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+                if (e.actionMasked == MotionEvent.ACTION_UP && !scaledThisGesture) {
+                    toggleZoomAt(e.x, e.y)   // plain double tap: 1x <-> 2x
+                }
+                return false
+            }
+        })
+    }
+
+    // ---------- Touch: one tap = UI, hold in upper-left = brightness ----------
+
+    private val holdMs = 1000L
+    private val holdZoneX = 0.5f   // left 50% of the screen width
+    private val holdZoneY = 0.4f   // top 40% of the screen height
+
+    private var curX = 0f
+    private var curY = 0f
+    private var rawDownX = 0f
+    private var rawDownY = 0f
     private var downTime = 0L
     private var moved = false
     private var ignoreTap = false
+    private var holdFired = false
+    private var brightDrag = false
+    private var dragStartLevel = 0f
+    private var doubleTapGesture = false
+    private var overlayGesture = false
+    private var swallow = false
+    private var detReset = false
+    private var lastPanX = 0f
+    private var pendingToggle = false
+    private var tapRawX = 0f
+    private var tapRawY = 0f
+
+    private val toggleRunnable = Runnable {
+        pendingToggle = false
+        toggleUi()
+    }
+
+    private val holdRunnable = Runnable {
+        holdFired = true
+        brightDrag = true
+        dragStartLevel = currentBrightness()
+        showBrightBar(dragStartLevel)
+        rv.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    private fun onOverlay(x: Float, y: Float): Boolean {
+        if (banner.visibility == View.VISIBLE && y <= banner.bottom) return true
+        if (scroller.visibility == View.VISIBLE && x >= scroller.right - dp(52) &&
+            y >= scroller.top && y <= scroller.bottom
+        ) return true
+        if (brightBar.visibility == View.VISIBLE &&
+            x >= brightBar.left && x <= brightBar.right &&
+            y >= brightBar.top && y <= brightBar.bottom
+        ) return true
+        return false
+    }
+
+    private fun cancelCopy(ev: MotionEvent): MotionEvent {
+        val c = MotionEvent.obtain(ev)
+        c.action = MotionEvent.ACTION_CANCEL
+        return c
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (heights.isEmpty()) return super.dispatchTouchEvent(ev)
+        curX = ev.x; curY = ev.y
+
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            zoomAnim?.cancel()
+            rawDownX = ev.x; rawDownY = ev.y
+            overlayGesture = onOverlay(ev.x, ev.y)
+            swallow = false; detReset = false
+            scaledThisGesture = false; doubleTapGesture = false
+            lastPanX = ev.x
+            // a second tap close to the first one is a double tap, not a UI toggle
+            if (pendingToggle &&
+                abs(ev.x - tapRawX) < dp(100) && abs(ev.y - tapRawY) < dp(100)
+            ) {
+                main.removeCallbacks(toggleRunnable)
+                pendingToggle = false
+            }
+        }
+        // pin, banner and brightness bar keep their own touches
+        if (overlayGesture) {
+            if (banner.visibility == View.VISIBLE) {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> scheduleUiHide()
+                    else -> main.removeCallbacks(hideUiRunnable)
+                }
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+
+        if (brightDrag) {
+            if (!detReset) {
+                val c = cancelCopy(ev)
+                scaleDetector.onTouchEvent(c); tapDetector.onTouchEvent(c)
+                c.recycle()
+                detReset = true
+            }
+        } else {
+            scaleDetector.onTouchEvent(ev)
+            tapDetector.onTouchEvent(ev)
+        }
+
+        if (scaleDetector.isInProgress && !swallow) {
+            swallow = true
+            val c = cancelCopy(ev)
+            super.dispatchTouchEvent(c)
+            c.recycle()
+        }
+        if (swallow) return true
+
+        // one finger, zoomed in: drag sideways to pan (up/down still scrolls the pages)
+        if (zoom > 1f && !brightDrag && ev.pointerCount == 1) {
+            if (ev.actionMasked == MotionEvent.ACTION_MOVE) {
+                rv.translationX = clampTx(rv.translationX + (ev.x - lastPanX), zoom)
+            }
+            lastPanX = ev.x
+        }
+        return super.dispatchTouchEvent(ev)
+    }
 
     private fun setupTouch() {
         val slop = ViewConfiguration.get(this).scaledTouchSlop
@@ -475,20 +773,48 @@ class MainActivity : Activity() {
         fun handle(e: MotionEvent) {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = e.x; downY = e.y; downTime = e.eventTime
-                    moved = false
+                    downTime = e.eventTime
+                    moved = false; holdFired = false; brightDrag = false
                     ignoreTap = rv.scrollState != RecyclerView.SCROLL_STATE_IDLE
+                    main.removeCallbacks(holdRunnable)
+                    if (!ignoreTap && heights.isNotEmpty() &&
+                        rawDownX < rv.width * holdZoneX && rawDownY < rv.height * holdZoneY
+                    ) {
+                        main.postDelayed(holdRunnable, holdMs)
+                    }
                 }
-                MotionEvent.ACTION_MOVE ->
-                    if (abs(e.x - downX) > slop || abs(e.y - downY) > slop) moved = true
-                MotionEvent.ACTION_UP ->
-                    if (!moved && !ignoreTap && e.eventTime - downTime < tapMs) toggleUi()
+                MotionEvent.ACTION_MOVE -> {
+                    if (brightDrag) {
+                        // slide up = brighter, over the height of the bar
+                        setBrightness(dragStartLevel + (rawDownY - curY) / dp(230).toFloat())
+                    } else if (abs(curX - rawDownX) > slop || abs(curY - rawDownY) > slop) {
+                        moved = true
+                        main.removeCallbacks(holdRunnable)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    main.removeCallbacks(holdRunnable)
+                    if (brightDrag) {
+                        brightDrag = false
+                        scheduleHideBar()
+                    } else if (e.actionMasked == MotionEvent.ACTION_UP &&
+                        !moved && !holdFired && !ignoreTap && !doubleTapGesture &&
+                        e.eventTime - downTime < tapMs
+                    ) {
+                        // wait a moment: a second tap would make this a double tap (zoom)
+                        pendingToggle = true
+                        tapRawX = rawDownX; tapRawY = rawDownY
+                        main.postDelayed(toggleRunnable, ViewConfiguration.getDoubleTapTimeout().toLong())
+                    }
+                }
             }
         }
         rv.addOnItemTouchListener(object : RecyclerView.SimpleOnItemTouchListener() {
             override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
-                handle(e); return false
+                handle(e)
+                return brightDrag && e.actionMasked == MotionEvent.ACTION_MOVE
             }
+            override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) { handle(e) }
         })
     }
 

@@ -10,8 +10,8 @@ android {
         applicationId = "com.manhwa.reader"
         minSdk = 24
         targetSdk = 34
-        versionCode = 8
-        versionName = "1.8"
+        versionCode = 9
+        versionName = "1.9"
         // App name shown on the phone: "Manhwa Reader v1.8"
         manifestPlaceholders["appLabel"] = "Manhwa Reader v$versionName"
     }

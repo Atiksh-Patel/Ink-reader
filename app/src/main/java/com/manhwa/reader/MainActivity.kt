@@ -3,6 +3,7 @@ package com.manhwa.reader
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
+import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -55,6 +56,8 @@ class MainActivity : Activity() {
     private lateinit var titleView: TextView
     private lateinit var status: TextView
     private lateinit var brightBar: BrightnessBar
+    private lateinit var bottomScrim: View
+    private lateinit var insetsCtl: WindowInsetsControllerCompat
 
     private var renderer: PdfRenderer? = null
     private var pfd: ParcelFileDescriptor? = null
@@ -116,8 +119,11 @@ class MainActivity : Activity() {
         }
         enableHighRefresh()
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        WindowCompat.getInsetsController(window, window.decorView).apply {
+        insetsCtl = WindowCompat.getInsetsController(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            // light icons, because the bars sit over dark scrims
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
             hide(WindowInsetsCompat.Type.systemBars())
         }
         screenW = resources.displayMetrics.widthPixels
@@ -140,6 +146,16 @@ class MainActivity : Activity() {
             setTextColor(0xFF888888.toInt()); textSize = 15f; gravity = Gravity.CENTER
         }
         root.addView(status, FrameLayout.LayoutParams(-1, -1))
+
+        // Soft dark fade behind the home button / gesture bar when the layout is showing
+        bottomScrim = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0x00000000, 0xCC000000.toInt())
+            )
+            visibility = View.GONE
+        }
+        root.addView(bottomScrim, FrameLayout.LayoutParams(-1, dp(110), Gravity.BOTTOM))
 
         // Pin + page label (right edge)
         scroller = ScrollerView(this).apply { visibility = View.GONE }
@@ -192,8 +208,7 @@ class MainActivity : Activity() {
                 leftMargin = dp(24); topMargin = dp(140)
             }
         )
-        val savedBrightness = prefs.getFloat("brightness", -1f)
-        if (savedBrightness > 0f) setBrightness(savedBrightness)
+        setBrightness(prefs.getFloat("sub_brightness", 1f))
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val top = max(
@@ -358,7 +373,11 @@ class MainActivity : Activity() {
         prefs.edit().putString(k, "$first:$frac").apply()
     }
 
-    override fun onPause() { super.onPause(); savePosition() }
+    override fun onPause() {
+        super.onPause()
+        savePosition()
+        try { contentResolver.unregisterContentObserver(brightObserver) } catch (_: Exception) {}
+    }
     override fun onStop() { super.onStop(); savePosition() }
 
     // ---------- Pin ----------
@@ -398,9 +417,17 @@ class MainActivity : Activity() {
 
     private val uiHideMs = 1500L   // layout hides this long after your last touch / scroll
 
+    /** Shows/hides the phone's own bars (status bar + notch area, home button / gesture bar). */
+    private fun setSystemBars(show: Boolean) {
+        if (show) insetsCtl.show(WindowInsetsCompat.Type.systemBars())
+        else insetsCtl.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
     private val hideUiRunnable = Runnable {
         banner.visibility = View.GONE
         scroller.visibility = View.GONE
+        bottomScrim.visibility = View.GONE
+        setSystemBars(false)
     }
 
     private fun scheduleUiHide() {
@@ -413,9 +440,13 @@ class MainActivity : Activity() {
             main.removeCallbacks(hideUiRunnable)
             banner.visibility = View.GONE
             scroller.visibility = View.GONE
+            bottomScrim.visibility = View.GONE
+            setSystemBars(false)
         } else {
             banner.visibility = View.VISIBLE
             scroller.visibility = View.VISIBLE
+            bottomScrim.visibility = View.VISIBLE
+            setSystemBars(true)
             updateScroller(snap = true)
             scheduleUiHide()
         }
@@ -506,26 +537,46 @@ class MainActivity : Activity() {
         override fun onViewRecycled(h: PageVH) { h.iv.setImageDrawable(null) }
     }
 
-    // ---------- Brightness ----------
+    // ---------- Brightness: a sub-meter of the system brightness ----------
+    // The bar is a share (0..1) of the phone's own brightness slider.
+    // 100% = exactly the system level (and auto-brightness keeps working).
+    // Lower = dimmer than the system level, and it keeps following the system slider.
+    // 0% = the dimmest the screen can go (never fully off), so you can always slide back up.
 
-    private var brightness = -1f
+    private var sub = 1f
 
-    private fun currentBrightness(): Float {
-        if (brightness >= 0f) return brightness
-        val w = window.attributes.screenBrightness
-        if (w >= 0f) return w
-        return try {
-            (Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f)
-                .coerceIn(0.02f, 1f)
-        } catch (_: Exception) { 0.5f }
+    private fun systemBrightness(): Float = try {
+        (Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f)
+            .coerceIn(0.02f, 1f)
+    } catch (_: Exception) { 0.5f }
+
+    private fun applyBrightness() {
+        val a = window.attributes
+        a.screenBrightness =
+            if (sub >= 0.99f) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            else (systemBrightness() * sub).coerceIn(0.01f, 1f)
+        window.attributes = a
     }
 
+    private fun currentBrightness(): Float = sub
+
     private fun setBrightness(v: Float) {
-        brightness = v.coerceIn(0.02f, 1f)
-        val a = window.attributes
-        a.screenBrightness = brightness
-        window.attributes = a
-        brightBar.level = brightness
+        sub = v.coerceIn(0f, 1f)
+        brightBar.level = sub
+        applyBrightness()
+    }
+
+    // follow the system slider live
+    private val brightObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) { applyBrightness() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        contentResolver.registerContentObserver(
+            Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS), false, brightObserver
+        )
+        applyBrightness()
     }
 
     private val hideBarRunnable = Runnable {
@@ -546,7 +597,7 @@ class MainActivity : Activity() {
     }
 
     private fun scheduleHideBar() {
-        if (brightness >= 0f) prefs.edit().putFloat("brightness", brightness).apply()
+        prefs.edit().putFloat("sub_brightness", sub).apply()
         main.removeCallbacks(hideBarRunnable)
         main.postDelayed(hideBarRunnable, 1600)
     }

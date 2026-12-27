@@ -1,5 +1,6 @@
 package com.manhwa.reader
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -14,6 +15,7 @@ import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.widget.LinearLayout
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -471,5 +473,136 @@ class BrightnessBar(ctx: Context) : View(ctx) {
                 listOf(Rect(0, 0, r - l, min(b - t, (200 * d).toInt())))
             )
         }
+    }
+}
+
+
+/** Three vertical dots (menu button). */
+class DotsView(ctx: Context) : View(ctx) {
+    private val d = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+    private val halo = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x55000000 }
+
+    override fun onDraw(c: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        for (i in -1..1) {
+            val y = cy + i * 7f * d
+            c.drawCircle(cx, y + 0.8f * d, 2.6f * d, halo)
+            c.drawCircle(cx, y, 2.2f * d, p)
+        }
+    }
+}
+
+/** Glass card used for the three-dots menu. */
+class GlassPanel(ctx: Context) : LinearLayout(ctx) {
+    private val d = resources.displayMetrics.density
+    private val rad = 20f * d
+    private val shadowP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x40000000 }
+    private val baseP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x99141620.toInt() }
+    private val sheenP = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val rimP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.2f * d
+    }
+    private val rect = RectF()
+
+    init { setWillNotDraw(false) }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        sheenP.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(), 0x55FFFFFF, 0x05FFFFFF, Shader.TileMode.CLAMP
+        )
+        rimP.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            intArrayOf(0xE0FFFFFF.toInt(), 0x22FFFFFF, 0x60FFFFFF),
+            floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun onDraw(c: Canvas) {
+        rect.set(2f * d, 2f * d, width - 2f * d, height - 4f * d)
+        c.save()
+        c.translate(0f, 3f * d)
+        c.drawRoundRect(rect, rad, rad, shadowP)
+        c.restore()
+        c.drawRoundRect(rect, rad, rad, baseP)
+        c.drawRoundRect(rect, rad, rad, sheenP)
+        rect.inset(0.6f * d, 0.6f * d)
+        c.drawRoundRect(rect, rad, rad, rimP)
+    }
+}
+
+/** Glass toggle switch. Red glass when on, clear glass when off. */
+class GlassSwitch(ctx: Context) : View(ctx) {
+    private val d = resources.displayMetrics.density
+
+    var checked = false
+        private set
+    var onChange: ((Boolean) -> Unit)? = null
+
+    private var t = 0f
+    private var anim: ValueAnimator? = null
+
+    private val offP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x38FFFFFF }
+    private val onP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xE0E5484D.toInt() }
+    private val rimP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.1f * d; color = 0x99FFFFFF.toInt()
+    }
+    private val thumbP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF6F6F8.toInt() }
+    private val shadowP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x4D000000 }
+    private val glossP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCCFFFFFF.toInt() }
+    private val rect = RectF()
+
+    init {
+        isClickable = true
+        setOnClickListener { toggle() }
+    }
+
+    fun setState(v: Boolean, withAnim: Boolean) {
+        checked = v
+        anim?.cancel()
+        val to = if (v) 1f else 0f
+        if (!withAnim) {
+            t = to
+            invalidate()
+            return
+        }
+        anim = ValueAnimator.ofFloat(t, to).apply {
+            duration = 180
+            addUpdateListener {
+                t = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    fun toggle() {
+        setState(!checked, true)
+        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        onChange?.invoke(checked)
+    }
+
+    override fun onMeasure(w: Int, h: Int) {
+        setMeasuredDimension((52 * d).toInt(), (30 * d).toInt())
+    }
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        rect.set(1f * d, 1f * d, w - 1f * d, h - 1f * d)
+        val rad = rect.height() / 2
+        c.drawRoundRect(rect, rad, rad, offP)
+        onP.alpha = (t * 0xE0).toInt()
+        c.drawRoundRect(rect, rad, rad, onP)
+        c.drawRoundRect(rect, rad, rad, rimP)
+
+        val r = 11f * d
+        val cx = 4f * d + r + t * (w - 8f * d - 2 * r)
+        val cy = h / 2
+        c.drawCircle(cx, cy + 1.4f * d, r, shadowP)
+        c.drawCircle(cx, cy, r, thumbP)
+        c.drawCircle(cx - 2.5f * d, cy - 4f * d, 3f * d, glossP)
     }
 }

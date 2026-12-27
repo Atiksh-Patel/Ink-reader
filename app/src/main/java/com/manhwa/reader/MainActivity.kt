@@ -3,17 +3,21 @@ package com.manhwa.reader
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Intent
+import android.content.IntentFilter
 import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.LruCache
@@ -47,7 +51,7 @@ class MainActivity : Activity() {
 
     private val behind = 2
     private val ahead = 6
-    private val maxPixels = 14_000_000L
+    private val maxPixels = 10_000_000L
 
     private lateinit var rv: RecyclerView
     private lateinit var lm: LinearLayoutManager
@@ -57,6 +61,12 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var brightBar: BrightnessBar
     private lateinit var bottomScrim: View
+    private lateinit var dots: DotsView
+    private lateinit var menuPanel: GlassPanel
+    private lateinit var upscaleSwitch: GlassSwitch
+    private var menuOpen = false
+    private var menuDismissGesture = false
+    private var upscalerEnabled = false
     private lateinit var insetsCtl: WindowInsetsControllerCompat
 
     private var renderer: PdfRenderer? = null
@@ -76,11 +86,80 @@ class MainActivity : Activity() {
     @Volatile private var wantFirst = 0
     @Volatile private var wantLast = 0
 
-    private val cache = object : LruCache<Int, Bitmap>(
-        (Runtime.getRuntime().maxMemory() / 3).toInt()
-    ) {
-        override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
+    // where you are right now (visible pages)
+    @Volatile private var focusFirst = 0
+    @Volatile private var focusLast = 0
+
+    /**
+     * Page cache that drops the pages farthest from where you are reading
+     * (pages behind you go first). The visible pages and the next two are never dropped,
+     * so a few very long pages can't push out the pages you're about to read.
+     */
+    private inner class PageCache {
+        private val map = HashMap<Int, Bitmap>()
+        private var bytes = 0L
+        val budget: Long = Runtime.getRuntime().maxMemory() / 3
+
+        @Synchronized fun get(k: Int): Bitmap? = map[k]
+
+        @Synchronized fun put(k: Int, v: Bitmap) {
+            map.put(k, v)?.let { bytes -= it.byteCount }
+            bytes += v.byteCount
+            trim()
+        }
+
+        @Synchronized fun evictAll() {
+            map.clear()
+            bytes = 0L
+        }
+
+        private fun trim() {
+            while (bytes > budget) {
+                var victim = -1
+                var worst = -1
+                for (k in map.keys) {
+                    if (k >= focusFirst && k <= focusLast + 2) continue
+                    val score = if (k > focusLast) k - focusLast else (focusFirst - k) + 2
+                    if (score > worst) { worst = score; victim = k }
+                }
+                if (victim < 0) break
+                bytes -= map.remove(victim)!!.byteCount
+            }
+        }
     }
+
+    private val cache = PageCache()
+
+    private var leanAt = 0L
+    private var leanValue = false
+
+    /** True in Battery Saver, or when the battery is at 20% or less and not charging. */
+    private fun lean(): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - leanAt < 5000) return leanValue
+        leanAt = now
+        var v = false
+        try {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            v = pm.isPowerSaveMode
+            if (!v) {
+                val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                if (i != null) {
+                    val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                    val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                    val status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                    val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL
+                    v = !charging && level >= 0 && level * 100 / max(1, scale) <= 20
+                }
+            }
+        } catch (_: Exception) {}
+        leanValue = v
+        return v
+    }
+
+    private fun pageBytes(p: Int): Long =
+        min(screenW.toLong() * heights[p], maxPixels) * 4
 
     @Suppress("DEPRECATION")
     private fun enableHighRefresh() {
@@ -119,6 +198,13 @@ class MainActivity : Activity() {
         }
         enableHighRefresh()
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // no solid black behind the phone's bars: our own glass panels sit there instead
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
         insetsCtl = WindowCompat.getInsetsController(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             // light icons, because the bars sit over dark scrims
@@ -149,13 +235,10 @@ class MainActivity : Activity() {
 
         // Soft dark fade behind the home button / gesture bar when the layout is showing
         bottomScrim = View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0x00000000, 0xCC000000.toInt())
-            )
+            background = glassBand(false)
             visibility = View.GONE
         }
-        root.addView(bottomScrim, FrameLayout.LayoutParams(-1, dp(110), Gravity.BOTTOM))
+        root.addView(bottomScrim, FrameLayout.LayoutParams(-1, dp(24), Gravity.BOTTOM))
 
         // Pin + page label (right edge)
         scroller = ScrollerView(this).apply { visibility = View.GONE }
@@ -178,21 +261,52 @@ class MainActivity : Activity() {
         titleView = TextView(this).apply {
             setTextColor(0xFFEDEDED.toInt()); textSize = 15f
             maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            setShadowLayer(3f * resources.displayMetrics.density, 0f, 1f, 0xB0000000.toInt())
+        }
+        dots = DotsView(this).apply {
+            setOnClickListener { if (menuOpen) closeMenu() else openMenu() }
         }
         banner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xEE000000.toInt(), 0x00000000)
-            )
-            setPadding(dp(4), dp(32), dp(16), dp(24))
+            background = glassBand(true)
+            setPadding(dp(4), dp(32), dp(8), dp(10))
             isClickable = true
             visibility = View.GONE
             addView(back, LinearLayout.LayoutParams(dp(44), dp(44)))
             addView(titleView, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(dots, LinearLayout.LayoutParams(dp(44), dp(44)))
         }
         root.addView(banner, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+
+        // Three-dots menu: a glass card with the upscaler switch
+        upscalerEnabled = prefs.getBoolean("upscaler_enabled", false)
+        upscaleSwitch = GlassSwitch(this).apply {
+            setState(upscalerEnabled, false)
+            onChange = { on -> setUpscaler(on) }
+        }
+        val upscaleLabel = TextView(this).apply {
+            text = "AI upscaler"
+            setTextColor(0xFFF2F2F4.toInt())
+            textSize = 15f
+        }
+        menuPanel = GlassPanel(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(14), dp(16), dp(18))
+            visibility = View.GONE
+            alpha = 0f
+            isClickable = true
+            setOnClickListener { upscaleSwitch.toggle() }
+            addView(upscaleLabel, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(upscaleSwitch, LinearLayout.LayoutParams(-2, -2))
+        }
+        root.addView(
+            menuPanel,
+            FrameLayout.LayoutParams(dp(230), -2, Gravity.TOP or Gravity.END).apply {
+                rightMargin = dp(12)
+            }
+        )
 
         // Brightness bar (left edge, appears after holding the upper-left area)
         brightBar = BrightnessBar(this).apply {
@@ -215,7 +329,14 @@ class MainActivity : Activity() {
                 insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars()).top,
                 insets.getInsets(WindowInsetsCompat.Type.displayCutout()).top
             )
-            banner.setPadding(dp(4), top + dp(8), dp(16), dp(24))
+            banner.setPadding(dp(4), top + dp(8), dp(8), dp(10))
+            val navBottom = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars()).bottom
+            val panelH = max(navBottom, dp(16))
+            val blp = bottomScrim.layoutParams
+            if (blp.height != panelH) {
+                blp.height = panelH
+                bottomScrim.layoutParams = blp
+            }
             insets
         }
 
@@ -227,6 +348,20 @@ class MainActivity : Activity() {
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    /** Semi-transparent glass band: light tint, soft sheen, hairline on the inner edge. */
+    private fun glassBand(top: Boolean): LayerDrawable {
+        val base = GradientDrawable().apply { setColor(0x8010131A.toInt()) }
+        val sheen = GradientDrawable(
+            if (top) GradientDrawable.Orientation.TOP_BOTTOM else GradientDrawable.Orientation.BOTTOM_TOP,
+            intArrayOf(0x30FFFFFF, 0x00FFFFFF)
+        )
+        val line = GradientDrawable().apply { setColor(0x40FFFFFF) }
+        return LayerDrawable(arrayOf(base, sheen, line)).apply {
+            setLayerGravity(2, if (top) Gravity.BOTTOM else Gravity.TOP)
+            setLayerHeight(2, maxOf(1, dp(1)))
+        }
+    }
 
     // ---------- Opening ----------
 
@@ -424,6 +559,7 @@ class MainActivity : Activity() {
     }
 
     private val hideUiRunnable = Runnable {
+        forceCloseMenu()
         banner.visibility = View.GONE
         scroller.visibility = View.GONE
         bottomScrim.visibility = View.GONE
@@ -432,12 +568,60 @@ class MainActivity : Activity() {
 
     private fun scheduleUiHide() {
         main.removeCallbacks(hideUiRunnable)
+        if (menuOpen) return   // stay open while the menu is showing
         main.postDelayed(hideUiRunnable, uiHideMs)
+    }
+
+    // ---------- Three-dots menu ----------
+
+    private fun setUpscaler(on: Boolean) {
+        upscalerEnabled = on
+        prefs.edit().putBoolean("upscaler_enabled", on).apply()
+        // the upscaler (v2.0) will hook in here
+    }
+
+    private fun openMenu() {
+        menuOpen = true
+        main.removeCallbacks(hideUiRunnable)
+        val lp = menuPanel.layoutParams as FrameLayout.LayoutParams
+        lp.topMargin = banner.bottom + dp(6)
+        menuPanel.layoutParams = lp
+        menuPanel.animate().cancel()
+        menuPanel.visibility = View.VISIBLE
+        menuPanel.translationY = -dp(6).toFloat()
+        menuPanel.animate().alpha(1f).translationY(0f).setDuration(160).start()
+    }
+
+    private fun closeMenu() {
+        if (!menuOpen) return
+        menuOpen = false
+        menuPanel.animate().cancel()
+        menuPanel.animate().alpha(0f).setDuration(120)
+            .withEndAction { menuPanel.visibility = View.GONE }.start()
+        scheduleUiHide()
+    }
+
+    private fun forceCloseMenu() {
+        menuOpen = false
+        menuPanel.animate().cancel()
+        menuPanel.alpha = 0f
+        menuPanel.visibility = View.GONE
+    }
+
+    private fun inMenuArea(x: Float, y: Float): Boolean {
+        if (menuPanel.visibility == View.VISIBLE &&
+            x >= menuPanel.left && x <= menuPanel.right &&
+            y >= menuPanel.top && y <= menuPanel.bottom
+        ) return true
+        val dl = banner.left + dots.left
+        val dt = banner.top + dots.top
+        return x >= dl && x <= dl + dots.width && y >= dt && y <= dt + dots.height
     }
 
     private fun toggleUi() {
         if (banner.visibility == View.VISIBLE) {
             main.removeCallbacks(hideUiRunnable)
+            forceCloseMenu()
             banner.visibility = View.GONE
             scroller.visibility = View.GONE
             bottomScrim.visibility = View.GONE
@@ -459,10 +643,37 @@ class MainActivity : Activity() {
         if (n == 0) return
         val first = max(0, lm.findFirstVisibleItemPosition())
         val last = max(first, lm.findLastVisibleItemPosition())
-        wantFirst = max(0, first - behind)
-        wantLast = min(n - 1, last + ahead)
-        for (p in first..wantLast) request(p)
-        for (p in first - 1 downTo wantFirst) request(p)
+        focusFirst = first
+        focusLast = last
+
+        // Plan the window by memory as well as by page count, so very long pages
+        // don't make the cache thrash. The next two pages are always preloaded.
+        val budget = cache.budget * 9 / 10
+        var used = 0L
+        for (p in first..last) used += pageBytes(p)
+
+        var hi = last
+        var cnt = 0
+        while (hi + 1 < n && cnt < ahead) {
+            val b = pageBytes(hi + 1)
+            if (cnt >= 2 && used + b > budget) break
+            used += b; hi++; cnt++
+        }
+
+        // low battery / Battery Saver: skip the pages behind you, spend the work on what's ahead
+        val behindNow = if (lean()) 0 else behind
+        var lo = first
+        cnt = 0
+        while (lo - 1 >= 0 && cnt < behindNow) {
+            val b = pageBytes(lo - 1)
+            if (used + b > budget) break
+            used += b; lo--; cnt++
+        }
+
+        wantFirst = lo
+        wantLast = hi
+        for (p in first..hi) request(p)
+        for (p in first - 1 downTo lo) request(p)
     }
 
     private fun request(pos: Int) {
@@ -741,6 +952,10 @@ class MainActivity : Activity() {
     }
 
     private fun onOverlay(x: Float, y: Float): Boolean {
+        if (menuPanel.visibility == View.VISIBLE &&
+            x >= menuPanel.left && x <= menuPanel.right &&
+            y >= menuPanel.top && y <= menuPanel.bottom
+        ) return true
         if (banner.visibility == View.VISIBLE && y <= banner.bottom) return true
         if (scroller.visibility == View.VISIBLE && x >= scroller.right - dp(52) &&
             y >= scroller.top && y <= scroller.bottom
@@ -761,6 +976,18 @@ class MainActivity : Activity() {
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (heights.isEmpty()) return super.dispatchTouchEvent(ev)
         curX = ev.x; curY = ev.y
+
+        // a tap outside the open menu only closes it
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            menuDismissGesture = menuOpen && !inMenuArea(ev.x, ev.y)
+            if (menuDismissGesture) closeMenu()
+        }
+        if (menuDismissGesture) {
+            if (ev.actionMasked == MotionEvent.ACTION_UP ||
+                ev.actionMasked == MotionEvent.ACTION_CANCEL
+            ) menuDismissGesture = false
+            return true
+        }
 
         if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
             zoomAnim?.cancel()
@@ -867,6 +1094,11 @@ class MainActivity : Activity() {
             }
             override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) { handle(e) }
         })
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (menuOpen) closeMenu() else super.onBackPressed()
     }
 
     override fun onDestroy() {
